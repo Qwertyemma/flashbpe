@@ -19,11 +19,11 @@ This project began as a fork of [karpathy/rustbpe](https://github.com/karpathy/r
 - Byte-level BPE training with parallelized pair-counting (rayon)
 - `O(n log n)` encoding via a heap-driven merge loop, not a linear rescan
 - Streams training data from any Python iterable — no need to materialize your whole corpus as a list first
-- GPT-4 style regex pre-tokenization by default (`GPT4_PATTERN`), overridable
+- GPT-4 style pre-tokenization by default (`GPT4_PATTERN`), overridable with `pattern=`. The default pattern is split by a hand-written scanner that is about 10x faster than the regex engine and gives identical pieces; a custom pattern still runs through the regex engine
 - Structured training logs (`log` + `pyo3-log`) forwarded straight into Python's `logging`
 - Decode raises real `ValueError` / `UnicodeDecodeError` on bad input instead of silently dropping or mangling bytes
 - Direct export to `tiktoken`'s `mergeable_ranks` format for fast inference
-- 13 Rust-level unit tests covering the merge algorithm directly, independent of Python
+- 17 Rust-level unit tests covering the merge algorithm and the splitter directly, independent of Python
 
 ## Installation
 

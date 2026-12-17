@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::HashMap as StdHashMap;
+use std::sync::OnceLock;
 
 use ahash::{AHashMap, AHashSet};
 use compact_str::CompactString;
@@ -22,6 +23,164 @@ const GPT4_PATTERN: &str = concat!(
 
 /// A pair of adjacent token IDs.
 type Pair = (u32, u32);
+
+// =============================================================================
+// Splitter
+// =============================================================================
+
+/// Character classes used by the hand-written splitter.
+const OTHER: u8 = 0;
+const LETTER: u8 = 1;
+const NUMBER: u8 = 2;
+const SPACE: u8 = 3;
+
+/// Class of every Unicode code point, built once from the regex engine itself
+/// (`\p{L}`, `\p{N}`, `\s`) so the splitter always agrees with `GPT4_PATTERN`,
+/// whatever Unicode version the regex crate ships.
+fn char_classes() -> &'static [u8] {
+    static TABLE: OnceLock<Vec<u8>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = vec![OTHER; 0x11_0000];
+        let all: String = (0..0x11_0000u32).filter_map(char::from_u32).collect();
+        for (class, pattern) in [(LETTER, r"\p{L}+"), (NUMBER, r"\p{N}+"), (SPACE, r"\s+")] {
+            let re = Regex::new(pattern).expect("valid class pattern");
+            let mut chars = all.char_indices().peekable();
+            for m in re.find_iter(&all) {
+                let m = m.expect("class match");
+                while chars.next_if(|&(i, _)| i < m.start()).is_some() {}
+                while let Some((_, c)) = chars.next_if(|&(i, _)| i < m.end()) {
+                    table[c as usize] = class;
+                }
+            }
+        }
+        table
+    })
+}
+
+/// End of the piece that starts at byte `i` of `text`. Same rules, in the same
+/// order, as `GPT4_PATTERN`, but without running a regex engine.
+fn piece_end(text: &str, i: usize, table: &[u8]) -> usize {
+    let rest = &text[i..];
+    let class = |c: char| table[c as usize];
+    let first = rest.chars().next().expect("piece_end needs text left");
+    let after = &rest[first.len_utf8()..];
+
+    // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)   ('ſ folds to 's' in a case-insensitive regex)
+    if first == '\'' {
+        let mut next = after.chars();
+        if let Some(x) = next.next() {
+            let x = x.to_ascii_lowercase();
+            if matches!(x, 's' | 'ſ' | 't' | 'm' | 'd') {
+                return i + 1 + x.len_utf8();
+            }
+            let y = next.next().map(|y| y.to_ascii_lowercase());
+            if matches!(
+                (x, y),
+                ('r', Some('e')) | ('v', Some('e')) | ('l', Some('l'))
+            ) {
+                return i + 3;
+            }
+        }
+    }
+
+    // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+    let letters = |s: &str| s.find(|c: char| class(c) != LETTER).unwrap_or(s.len());
+    if class(first) == LETTER {
+        return i + first.len_utf8() + letters(after);
+    }
+    if first != '\r' && first != '\n' && class(first) != NUMBER {
+        if let Some(second) = after.chars().next() {
+            if class(second) == LETTER {
+                let tail = &after[second.len_utf8()..];
+                return i + first.len_utf8() + second.len_utf8() + letters(tail);
+            }
+        }
+    }
+
+    // 3. \p{N}{1,3}
+    if class(first) == NUMBER {
+        let digits = after
+            .chars()
+            .take(2)
+            .take_while(|&c| class(c) == NUMBER)
+            .map(char::len_utf8)
+            .sum::<usize>();
+        return i + first.len_utf8() + digits;
+    }
+
+    // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+    let punct = |c: char| class(c) == OTHER;
+    let skip = usize::from(first == ' ');
+    if punct(rest[skip..].chars().next().unwrap_or(' ')) {
+        let body = &rest[skip..];
+        let run = body.find(|c: char| !punct(c)).unwrap_or(body.len());
+        let newlines = body[run..]
+            .find(|c: char| c != '\r' && c != '\n')
+            .unwrap_or(body.len() - run);
+        return i + skip + run + newlines;
+    }
+
+    // 5, 6, 7. Whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+
+    let run = rest.find(|c: char| class(c) != SPACE).unwrap_or(rest.len());
+    let spaces = &rest[..run];
+    if let Some(last_newline) = spaces.rfind(['\r', '\n']) {
+        return i + last_newline + 1;
+    }
+    if run == rest.len() {
+        return i + run;
+    }
+    // Leave the last space for the next piece, which it then starts (" word").
+    let last = spaces.char_indices().next_back().map_or(0, |(k, _)| k);
+    if last > 0 {
+        i + last
+    } else {
+        i + run
+    }
+}
+
+/// Splits `text` into pieces. Uses the hand-written splitter when `fast` is set
+/// (the default pattern), and the regex otherwise (a custom pattern).
+enum Pieces<'r, 't> {
+    Fast {
+        text: &'t str,
+        pos: usize,
+        table: &'static [u8],
+    },
+    Regex(fancy_regex::Matches<'r, 't>),
+}
+
+impl<'t> Iterator for Pieces<'_, 't> {
+    type Item = Result<&'t str, Box<fancy_regex::Error>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Pieces::Fast { text, pos, table } => {
+                if *pos >= text.len() {
+                    return None;
+                }
+                let end = piece_end(text, *pos, table);
+                let piece = &text[*pos..end];
+                *pos = end;
+                Some(Ok(piece))
+            }
+            Pieces::Regex(matches) => matches
+                .next()
+                .map(|m| m.map(|m| m.as_str()).map_err(Box::new)),
+        }
+    }
+}
+
+fn split_pieces<'r, 't>(re: &'r Regex, fast: bool, text: &'t str) -> Pieces<'r, 't> {
+    if fast {
+        Pieces::Fast {
+            text,
+            pos: 0,
+            table: char_classes(),
+        }
+    } else {
+        Pieces::Regex(re.find_iter(text))
+    }
+}
 
 // =============================================================================
 // Word
@@ -48,27 +207,26 @@ impl Word {
         self.ids.windows(2).map(|w| (w[0], w[1]))
     }
 
-    /// Replace every non-overlapping occurrence of `pair` with `new_id`.
+    /// Replace every non-overlapping occurrence of `pair` with `new_id`, in place.
     ///
-    /// Returns `(pair, delta)` entries describing how the global pair counts
-    /// change as a result: `-1` means a pair was consumed, `+1` means one
-    /// was created at a boundary adjacent to the new token.
-    fn merge_pair(&mut self, pair: Pair, new_id: u32) -> Vec<(Pair, i32)> {
+    /// Appends `(pair, delta)` entries to `deltas` describing how the global
+    /// pair counts change as a result: `-1` means a pair was consumed, `+1`
+    /// means one was created at a boundary adjacent to the new token.
+    /// `w` is where the next token is written, `r` where it is read, so `w <= r`
+    /// always holds and nothing unread is overwritten.
+    fn merge_pair(&mut self, pair: Pair, new_id: u32, deltas: &mut Vec<(Pair, i32)>) {
         let (a, b) = pair;
         let n = self.ids.len();
         if n < 2 {
-            return Vec::new();
+            return;
         }
 
-        let mut out = Vec::with_capacity(n);
-        let mut deltas = Vec::with_capacity(8);
-        let mut i = 0;
-
-        while i < n {
-            if i + 1 < n && self.ids[i] == a && self.ids[i + 1] == b {
-                let left = out.last().copied();
-                let right = if i + 2 < n {
-                    Some(self.ids[i + 2])
+        let (mut w, mut r) = (0, 0);
+        while r < n {
+            if r + 1 < n && self.ids[r] == a && self.ids[r + 1] == b {
+                let left = if w > 0 { Some(self.ids[w - 1]) } else { None };
+                let right = if r + 2 < n {
+                    Some(self.ids[r + 2])
                 } else {
                     None
                 };
@@ -83,16 +241,16 @@ impl Word {
                     deltas.push(((new_id, y), 1));
                 }
 
-                out.push(new_id);
-                i += 2;
+                self.ids[w] = new_id;
+                w += 1;
+                r += 2;
             } else {
-                out.push(self.ids[i]);
-                i += 1;
+                self.ids[w] = self.ids[r];
+                w += 1;
+                r += 1;
             }
         }
-
-        self.ids = out;
-        deltas
+        self.ids.truncate(w);
     }
 }
 
@@ -245,11 +403,15 @@ pub struct Tokenizer {
     pattern: String,
     /// Compiled form of `pattern` used at encode / train time.
     compiled_pattern: Regex,
+    /// True when `pattern` is the default one, which the hand-written splitter handles.
+    fast_split: bool,
     /// Pre-computed byte→rank table for the 256 base tokens.
     /// Built once at construction and reused by every `encode` call.
     byte_to_rank: [u32; 256],
     /// Pre-computed rank→byte table for the 256 base tokens.
     rank_to_byte: [u8; 256],
+    /// Bytes of every token, built on first use and reused by decode / save.
+    token_bytes: OnceLock<Vec<Vec<u8>>>,
 }
 
 impl Default for Tokenizer {
@@ -267,8 +429,10 @@ impl Tokenizer {
             merges: StdHashMap::new(),
             pattern: String::new(),
             compiled_pattern: Regex::new("").unwrap(),
+            fast_split: false,
             byte_to_rank,
             rank_to_byte,
+            token_bytes: OnceLock::new(),
         }
     }
 
@@ -309,6 +473,7 @@ impl Tokenizer {
         self.pattern = pat.clone();
         self.compiled_pattern = Regex::new(&pat)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        self.fast_split = pat == GPT4_PATTERN;
 
         let num_merges = vocab_size - 256;
         log::info!(
@@ -323,6 +488,7 @@ impl Tokenizer {
         };
 
         let compiled = self.compiled_pattern.clone();
+        let fast = self.fast_split;
         let mut counts: AHashMap<CompactString, i32> = AHashMap::new();
         let mut buf: Vec<String> = Vec::with_capacity(buffer_size);
         let mut total_sequences = 0u64;
@@ -374,8 +540,8 @@ impl Tokenizer {
                 buf.par_iter()
                     .map(|s| {
                         let mut m: AHashMap<CompactString, i32> = AHashMap::new();
-                        for mat in compiled.find_iter(s) {
-                            let piece = mat.expect("regex match failed").as_str();
+                        for piece in split_pieces(&compiled, fast, s) {
+                            let piece = piece.expect("regex match failed");
                             *m.entry(CompactString::from(piece)).or_default() += 1;
                         }
                         m
@@ -413,6 +579,7 @@ impl Tokenizer {
 
         // Phase 2 — incremental merge loop.
         self.merges.clear();
+        self.token_bytes = OnceLock::new();
 
         py.detach(|| {
             log::info!(
@@ -437,6 +604,7 @@ impl Tokenizer {
 
             log::info!("Starting merge loop");
             let mut merges_done = 0u32;
+            let mut deltas: Vec<(Pair, i32)> = Vec::new();
             while merges_done < num_merges {
                 let Some(mut top) = heap.pop() else {
                     break;
@@ -464,7 +632,9 @@ impl Tokenizer {
                 // resulting pair-count deltas back into `pair_counts`.
                 let mut local_pos: AHashMap<Pair, AHashSet<usize>> = AHashMap::new();
                 for &wi in &top.pos {
-                    for (pair, delta) in words[wi].merge_pair(top.pair, new_id) {
+                    deltas.clear();
+                    words[wi].merge_pair(top.pair, new_id, &mut deltas);
+                    for &(pair, delta) in &deltas {
                         let dt = delta * cvec[wi];
                         if dt != 0 {
                             *pair_counts.entry(pair).or_default() += dt;
@@ -531,7 +701,7 @@ impl Tokenizer {
 
         let mut all_ids = Vec::new();
 
-        for mat in self.compiled_pattern.find_iter(text) {
+        for mat in split_pieces(&self.compiled_pattern, self.fast_split, text) {
             let mat = match mat {
                 Ok(mat) => mat,
                 Err(e) => {
@@ -539,7 +709,7 @@ impl Tokenizer {
                     continue;
                 }
             };
-            let bytes: Vec<u8> = mat.as_str().bytes().collect();
+            let bytes: Vec<u8> = mat.bytes().collect();
             let n = bytes.len();
             if n == 0 {
                 continue;
@@ -627,7 +797,7 @@ impl Tokenizer {
 
     /// Decode a sequence of token IDs back into a UTF-8 string.
     pub fn decode(&self, py: Python<'_>, ids: Vec<u32>) -> PyResult<String> {
-        let tb = self.build_token_bytes();
+        let tb = self.cached_token_bytes();
         let mut bytes: Vec<u8> = Vec::new();
         for id in &ids {
             let token_bytes = tb.get(*id as usize).ok_or_else(|| {
@@ -682,7 +852,7 @@ impl Tokenizer {
     ///
     /// Pass the result directly to `tiktoken.Encoding(mergeable_ranks=…)`.
     pub fn get_mergeable_ranks(&self) -> Vec<(Vec<u8>, u32)> {
-        let tb = self.build_token_bytes();
+        let tb = self.cached_token_bytes();
         tb.iter()
             .enumerate()
             .filter(|(_, bytes)| !bytes.is_empty())
@@ -707,7 +877,7 @@ impl Tokenizer {
     /// the GPT-2 byte encoder so every token appears as a printable string.
     pub fn save(&self, vocab_path: &str, merges_path: &str) -> PyResult<()> {
         let byte_enc = build_byte_encoder();
-        let tb = self.build_token_bytes();
+        let tb = self.cached_token_bytes();
         let non_empty = tb.iter().filter(|b| !b.is_empty()).count();
         let mut written = 0usize;
 
@@ -743,6 +913,11 @@ impl Tokenizer {
 }
 
 impl Tokenizer {
+    /// `build_token_bytes`, computed on first use and reused until the next training run.
+    fn cached_token_bytes(&self) -> &Vec<Vec<u8>> {
+        self.token_bytes.get_or_init(|| self.build_token_bytes())
+    }
+
     /// Reconstruct the raw byte sequence for every token rank.
     ///
     /// Ranks 0–255 are single bytes.  Merged tokens are built up
@@ -813,8 +988,10 @@ mod tests {
             merges: StdHashMap::new(),
             pattern: pattern.to_string(),
             compiled_pattern: Regex::new(pattern).unwrap(),
+            fast_split: pattern == GPT4_PATTERN,
             byte_to_rank,
             rank_to_byte,
+            token_bytes: OnceLock::new(),
         }
     }
 
@@ -844,7 +1021,8 @@ mod tests {
         let mut word = Word {
             ids: vec![1, 2, 3, 1, 2],
         };
-        let deltas = word.merge_pair((1, 2), 99);
+        let mut deltas = Vec::new();
+        word.merge_pair((1, 2), 99, &mut deltas);
 
         let mut delta_map: StdHashMap<Pair, i32> = StdHashMap::new();
         for (pair, delta) in deltas {
@@ -996,8 +1174,11 @@ mod tests {
             // iteration can find and merge them too (this is what the real
             // train_from_iterator loop does with `local_pos` re-insertion).
             let mut local_pos: AHashMap<Pair, AHashSet<usize>> = AHashMap::new();
+            let mut deltas = Vec::new();
             for &wi in &top.pos {
-                for (pair, delta) in words[wi].merge_pair(top.pair, new_id) {
+                deltas.clear();
+                words[wi].merge_pair(top.pair, new_id, &mut deltas);
+                for &(pair, delta) in &deltas {
                     let dt = delta * counts[wi];
                     if dt != 0 {
                         *pair_counts.entry(pair).or_default() += dt;
@@ -1023,5 +1204,140 @@ mod tests {
         assert_eq!(tok.merges.len(), 2);
         assert_eq!(tok.merges.get(&(a, a)), Some(&256));
         assert_eq!(tok.merges.get(&(256, a)), Some(&257));
+    }
+
+    // -------------------------------------------------------------------------
+    // Hand-written splitter vs the regex
+    // -------------------------------------------------------------------------
+
+    fn split_both(text: &str) -> (Vec<String>, Vec<String>) {
+        let re = Regex::new(GPT4_PATTERN).unwrap();
+        let collect = |fast| {
+            split_pieces(&re, fast, text)
+                .map(|piece| piece.unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        (collect(true), collect(false))
+    }
+
+    fn assert_same_split(text: &str) {
+        let (fast, regex) = split_both(text);
+        assert_eq!(fast, regex, "different pieces for {text:?}");
+        assert_eq!(fast.concat(), text, "pieces lost text for {text:?}");
+    }
+
+    #[test]
+    fn test_fast_split_matches_regex_on_hand_picked_text() {
+        for text in [
+            "",
+            " ",
+            "a",
+            "Hello, world 123",
+            "Hello,   world",
+            "  leading and trailing  ",
+            "tabs\t\tand\nnewlines\r\n\r\nmixed  \n  ",
+            "end with spaces   ",
+            "\n\n\n",
+            " \n ",
+            "x \n\ny",
+            "don't DON'T I'm you're we've they'll he'd 'S 'T 'RE 'VE 'M 'LL 'D",
+            "'ſ 'ſtill 'e 'r 'l 'v 'x ''s '' '",
+            "'ſtill",
+            "x\n'ſtill",
+            "I'M WE'VE YOU'RE THEY'LL HE'D IT'S IT'ſ",
+            "rock'n'roll it's' ''hello",
+            "123 4567 89012 3456789",
+            "٣٤٥ ²³ Ⅷ ½ 1,234.56",
+            "naïve café Ünïcödé straße ß",
+            "日本語のテキスト 中文 한국어 العربية עברית",
+            "ไทย กำลัง น้ำ \u{0e31}\u{0e48}",
+            "e\u{301} combining \u{301}alone",
+            "emoji 😀🎉 and 👨‍👩‍👧",
+            "punctuation!!! ?!?  ... --- (a) [b] {c} <d> @#$%^&*",
+            " !",
+            "  !",
+            "\t!",
+            "!\n",
+            "!\n\n",
+            "!\r\n x",
+            " !\n",
+            "snake_case_name CamelCaseName",
+            "a\u{a0}b\u{2003}c\u{3000}d\u{85}e\u{2028}f",
+            "\u{feff}bom and \u{200b}zero width",
+            "x=1;y=22;z=333;w=4444",
+            "fn main() {\n    println!(\"hi\");\n}\n",
+            "// comment\n\n\t# another\r\n",
+            "  \n  \n  word",
+        ] {
+            assert_same_split(text);
+        }
+    }
+
+    #[test]
+    fn test_fast_split_matches_regex_on_random_text() {
+        let alphabet: Vec<char> = [
+            "a", "Z", "é", "ß", "ſ", "'", "s", "t", "r", "e", "v", "l", "d", "m", "S", "R", " ",
+            "\t", "\n", "\r", "\u{a0}", "\u{85}", "\u{2003}", "\u{3000}", "1", "9", "٣", "²", "Ⅷ",
+            "!", "-", "(", "。", "中", "\u{0e31}", "\u{301}", "😀", "_", "$", "\u{200b}",
+        ]
+        .iter()
+        .map(|s| s.chars().next().unwrap())
+        .collect();
+        let re = Regex::new(GPT4_PATTERN).unwrap();
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..50_000 {
+            let len = (next() % 40) as usize;
+            let text: String = (0..len)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            let fast: Vec<&str> = split_pieces(&re, true, &text)
+                .map(|piece| piece.unwrap())
+                .collect();
+            let regex: Vec<&str> = split_pieces(&re, false, &text)
+                .map(|piece| piece.unwrap())
+                .collect();
+            assert_eq!(fast, regex, "different pieces for {text:?}");
+        }
+    }
+
+    /// Every Unicode code point, alone and inside a few contexts. Slow in a debug
+    /// build, so it only runs with `cargo test --release -- --ignored`.
+    #[test]
+    #[ignore]
+    fn test_fast_split_matches_regex_for_every_code_point() {
+        let re = Regex::new(GPT4_PATTERN).unwrap();
+        for code in (0..0x11_0000u32).filter_map(char::from_u32) {
+            for text in [
+                format!("{code}"),
+                format!("a{code}b"),
+                format!(" {code}"),
+                format!("{code} "),
+                format!("'{code}"),
+                format!("1{code}2\n"),
+            ] {
+                let fast: Vec<&str> = split_pieces(&re, true, &text)
+                    .map(|piece| piece.unwrap())
+                    .collect();
+                let regex: Vec<&str> = split_pieces(&re, false, &text)
+                    .map(|piece| piece.unwrap())
+                    .collect();
+                assert_eq!(fast, regex, "different pieces for {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_split_pieces_uses_the_regex_for_a_custom_pattern() {
+        let re = Regex::new(r"[a-z]+").unwrap();
+        let pieces: Vec<&str> = split_pieces(&re, false, "ab, cd!ef")
+            .map(|piece| piece.unwrap())
+            .collect();
+        assert_eq!(pieces, vec!["ab", "cd", "ef"]); // the gaps are skipped, as the regex always did
     }
 }
