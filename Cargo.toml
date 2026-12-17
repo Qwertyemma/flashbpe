@@ -1,6 +1,6 @@
 [package]
 name = "flashbpe"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A Rust implementation of a Byte Pair Encoding tokenizer, with Python bindings via PyO3"
 license = "MIT"

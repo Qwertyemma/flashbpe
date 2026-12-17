@@ -106,3 +106,63 @@ def test_get_mergeable_ranks_exports_cleanly_to_tiktoken_shape():
     assert len(mergeable_ranks) == 260
     assert all(isinstance(k, bytes) for k in mergeable_ranks)
     assert all(isinstance(v, int) for v in mergeable_ranks.values())
+
+
+# --- default pattern: hand-written splitter, custom pattern: regex ----------
+
+SAMPLE_TEXTS = [
+    "Hello, world 123 and 4567 \n\n  indented\r\nline  ",
+    "don't DON'T I'm you're we've they'll he'd it's 'ſ",
+    "naïve café straße 日本語のテキスト 中文 한국어 العربية ไทย \u0e31\u0e48",
+    "emoji 😀🎉 👨‍👩‍👧 combining e\u0301 tabs\t\tand\u00a0nbsp\u3000ideographic",
+    "fn main() {\n    println!(\"hi\");\n}\n// comment\n",
+] * 20
+
+
+def train(pattern=None, vocab_size=400):
+    tok = flashbpe.Tokenizer()
+    if pattern is None:
+        tok.train_from_iterator(SAMPLE_TEXTS, vocab_size=vocab_size)
+    else:
+        tok.train_from_iterator(SAMPLE_TEXTS, vocab_size=vocab_size, pattern=pattern)
+    return tok
+
+
+def test_default_pattern_trains_the_same_as_the_regex():
+    """A pattern that means the same as the default but is spelled differently goes through the
+    regex engine; it must learn exactly the same vocabulary and encode exactly the same ids."""
+    fast = train()
+    same_meaning = train(pattern=fast.get_pattern() + r"|(?!)")
+    assert same_meaning.get_pattern() != fast.get_pattern()
+    assert fast.get_mergeable_ranks() == same_meaning.get_mergeable_ranks()
+    for text in SAMPLE_TEXTS[:5]:
+        assert fast.encode(text) == same_meaning.encode(text)
+
+
+def test_default_pattern_roundtrips_unicode_text():
+    tok = train()
+    for text in SAMPLE_TEXTS[:5] + ["", " ", "\n", "   ", "'", "a'"]:
+        assert tok.decode(tok.encode(text)) == text
+
+
+def test_custom_pattern_is_used_for_encoding():
+    tok = flashbpe.Tokenizer()
+    tok.train_from_iterator(["abc123 def456"] * 10, vocab_size=280, pattern=r"[a-zA-Z]+|[0-9]+|\s+")
+    # letters and digits never merge into one token under this pattern, unlike the default one
+    assert len(tok.encode("abc123")) >= 2
+    assert tok.decode(tok.encode("abc 123 def")) == "abc 123 def"
+
+
+def test_decode_follows_retraining():
+    """decode caches the bytes of every token; training again must rebuild that cache."""
+    tok = flashbpe.Tokenizer()
+    tok.train_from_iterator(["aaaa bbbb aaaa bbbb"] * 10, vocab_size=270)
+    first = tok.get_mergeable_ranks()
+    assert tok.decode([256]) == first[256][0].decode()
+
+    tok.train_from_iterator(["cdcdcd efefef cdcdcd efefef"] * 10, vocab_size=270)
+    second = tok.get_mergeable_ranks()
+    assert second != first
+    assert tok.decode([256]) == second[256][0].decode()
+    text = "cdcdcd efefef"
+    assert tok.decode(tok.encode(text)) == text
